@@ -25,7 +25,7 @@ type Decision =
 interface PendingOrder {
   action: 'buy' | 'sell';
   asset: Asset;
-  step: number;
+  timestamp: number;
   spend?: bigint;
   sellQty?: bigint;
   tag?: 'trend' | 'safeguard';
@@ -169,12 +169,14 @@ class ExactShadowLedger {
         const eq = this.totalHoldings();
         if (eq > this.peakEquity) this.peakEquity = eq;
       }
+      // Orders only live to the immediately following 15m step; expire any older unfilled orders
+      this.pending = this.pending.filter((ord) => ord.timestamp + PARAMS.stepMs === timestamp);
       this.lastTimestamp = timestamp;
       this.stepIndex += 1;
       this.reservedBtc = 0n;
     }
 
-    // Replicate exact fill rules for orders queued on the immediately preceding step
+    // Replicate exact fill rules for orders queued on the immediately preceding 15m step
     for (let i = 0; i < this.pending.length; ) {
       const ord = this.pending[i];
       if (ord.asset !== asset) {
@@ -182,7 +184,7 @@ class ExactShadowLedger {
         continue;
       }
       this.pending.splice(i, 1);
-      if (ord.step !== this.stepIndex - 1 || openPrice <= 0n) continue;
+      if (ord.timestamp + PARAMS.stepMs !== timestamp || openPrice <= 0n) continue;
 
       if (ord.action === 'buy' && ord.spend && ord.spend > 0n) {
         const afterFee = (ord.spend * FEE_NUM) / FEE_DEN;
@@ -231,7 +233,7 @@ class ExactShadowLedger {
       const spend = (equity * BigInt(decision.pct)) / 100n;
       if (spend > 0n && spend <= this.btc - this.reservedBtc) {
         this.reservedBtc += spend;
-        this.pending.push({ action: 'buy', asset, step: this.stepIndex, spend, tag });
+        this.pending.push({ action: 'buy', asset, timestamp: this.lastTimestamp, spend, tag });
       }
     } else if (decision.action === 'sell') {
       const close = this.latestClose[asset];
@@ -240,7 +242,7 @@ class ExactShadowLedger {
       const wantQty = (targetVal * SCALE) / close;
       const sellQty = wantQty >= this.qty[asset] ? this.qty[asset] : wantQty;
       if (sellQty > 0n) {
-        this.pending.push({ action: 'sell', asset, step: this.stepIndex, sellQty });
+        this.pending.push({ action: 'sell', asset, timestamp: this.lastTimestamp, sellQty });
       }
     }
   }
