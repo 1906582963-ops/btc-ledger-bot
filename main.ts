@@ -77,10 +77,11 @@ const PARAMS = {
   maxUpperWickShare: 0.58,
   lastTrendEntryStep: 256,
 
-  // Timestamp-anchored late participation safeguard (gap-safe even with <= 5 missing steps)
+  // Timestamp-anchored late participation safeguard (gap-safe across any <= 5 missing steps)
   stepMs: 900_000,
-  safeguardStartElapsed: 281,
-  safeguardForceElapsed: 284,
+  safeguardStartElapsed: 268,
+  safeguardAnyAssetElapsed: 270,
+  safeguardEndElapsed: 281,
 } as const;
 
 function isTrackedAsset(value: string): value is Asset {
@@ -136,14 +137,16 @@ function computeWindowStats(series: number[], lookback: number): { mean: number;
 class ExactShadowLedger {
   btc: bigint = SCALE;
   qty: Record<Asset, bigint> = { ETH: 0n, SOL: 0n, RAY: 0n };
+  costBasisBtc: Record<Asset, bigint> = { ETH: 0n, SOL: 0n, RAY: 0n };
   latestClose: Record<Asset, bigint> = { ETH: 0n, SOL: 0n, RAY: 0n };
   entryPrice: Record<Asset, number> = { ETH: 0, SOL: 0, RAY: 0 };
   peakPrice: Record<Asset, number> = { ETH: 0, SOL: 0, RAY: 0 };
   entryStep: Record<Asset, number> = { ETH: -1, SOL: -1, RAY: -1 };
   entryTag: Record<Asset, '' | 'trend' | 'safeguard'> = { ETH: '', SOL: '', RAY: '' };
+  lastExitStep: Record<Asset, number> = { ETH: -99, SOL: -99, RAY: -99 };
+  lastExitWasLoss: Record<Asset, boolean> = { ETH: false, SOL: false, RAY: false };
 
   pending: PendingOrder[] = [];
-  reservedBtc: bigint = 0n;
   firstTimestamp = -1;
   lastTimestamp = -1;
   stepIndex = -1;
@@ -160,6 +163,35 @@ class ExactShadowLedger {
     return total;
   }
 
+  reservedBuyBtc(): bigint {
+    let sum = 0n;
+    for (const ord of this.pending) {
+      if (ord.action === 'buy' && ord.spend) sum += ord.spend;
+    }
+    return sum;
+  }
+
+  hasUnconfirmedPriorOrder(): boolean {
+    for (const ord of this.pending) {
+      if (ord.timestamp < this.lastTimestamp) return true;
+    }
+    return false;
+  }
+
+  hasQueuedBuyThisStep(): boolean {
+    for (const ord of this.pending) {
+      if (ord.action === 'buy' && ord.timestamp === this.lastTimestamp) return true;
+    }
+    return false;
+  }
+
+  hasPendingOrderFor(asset: Asset): boolean {
+    for (const ord of this.pending) {
+      if (ord.asset === asset) return true;
+    }
+    return false;
+  }
+
   onCandleOpen(asset: Asset, timestamp: number, openPrice: bigint, closePrice: bigint): void {
     if (this.firstTimestamp < 0) {
       this.firstTimestamp = timestamp;
@@ -173,7 +205,6 @@ class ExactShadowLedger {
       this.pending = this.pending.filter((ord) => ord.timestamp + PARAMS.stepMs === timestamp);
       this.lastTimestamp = timestamp;
       this.stepIndex += 1;
-      this.reservedBtc = 0n;
     }
 
     // Replicate exact fill rules for orders queued on the immediately preceding 15m step
@@ -186,13 +217,14 @@ class ExactShadowLedger {
       this.pending.splice(i, 1);
       if (ord.timestamp + PARAMS.stepMs !== timestamp || openPrice <= 0n) continue;
 
-      if (ord.action === 'buy' && ord.spend && ord.spend > 0n) {
+      if (ord.action === 'buy' && ord.spend && ord.spend > 0n && ord.spend <= this.btc) {
         const afterFee = (ord.spend * FEE_NUM) / FEE_DEN;
         const bought = (afterFee * SCALE) / openPrice;
         if (bought > 0n) {
           this.btc -= ord.spend;
           const wasFlat = this.qty[asset] === 0n;
           this.qty[asset] += bought;
+          this.costBasisBtc[asset] += ord.spend;
           if (wasFlat) {
             this.entryPrice[asset] = Number(openPrice);
             this.peakPrice[asset] = Number(openPrice);
@@ -201,18 +233,24 @@ class ExactShadowLedger {
           }
           this.filledTrades += 1;
         }
-      } else if (ord.action === 'sell' && ord.sellQty && ord.sellQty > 0n) {
-        const sellAmt = ord.sellQty > this.qty[asset] ? this.qty[asset] : ord.sellQty;
+      } else if (ord.action === 'sell' && ord.sellQty && ord.sellQty > 0n && this.qty[asset] > 0n) {
+        const prevQty = this.qty[asset];
+        const sellAmt = ord.sellQty > prevQty ? prevQty : ord.sellQty;
         if (sellAmt > 0n) {
           const proceeds = (valuePbtc(sellAmt, openPrice) * FEE_NUM) / FEE_DEN;
+          const soldCostBasis = (this.costBasisBtc[asset] * sellAmt) / prevQty;
           this.qty[asset] -= sellAmt;
+          this.costBasisBtc[asset] -= soldCostBasis;
           this.btc += proceeds;
           if (this.qty[asset] === 0n) {
+            this.costBasisBtc[asset] = 0n;
             this.entryPrice[asset] = 0;
             this.peakPrice[asset] = 0;
             this.entryStep[asset] = -1;
             this.entryTag[asset] = '';
           }
+          this.lastExitStep[asset] = this.stepIndex;
+          this.lastExitWasLoss[asset] = proceeds < soldCostBasis;
           this.filledTrades += 1;
         }
       }
@@ -224,27 +262,32 @@ class ExactShadowLedger {
     }
   }
 
-  queueDecision(asset: Asset, decision: Decision, tag: 'trend' | 'safeguard' = 'trend'): void {
-    if (decision.action === 'hold') return;
+  queueDecision(asset: Asset, decision: Decision, tag: 'trend' | 'safeguard' = 'trend'): boolean {
+    if (decision.action === 'hold') return false;
     const equity = this.totalHoldings();
-    if (equity <= 0n) return;
+    if (equity <= 0n) return false;
 
     if (decision.action === 'buy') {
       const spend = (equity * BigInt(decision.pct)) / 100n;
-      if (spend > 0n && spend <= this.btc - this.reservedBtc) {
-        this.reservedBtc += spend;
+      const availableBtc = this.btc > this.reservedBuyBtc() ? this.btc - this.reservedBuyBtc() : 0n;
+      if (spend > 0n && spend <= availableBtc) {
         this.pending.push({ action: 'buy', asset, timestamp: this.lastTimestamp, spend, tag });
+        return true;
       }
+      return false;
     } else if (decision.action === 'sell') {
       const close = this.latestClose[asset];
-      if (close <= 0n || this.qty[asset] <= 0n) return;
+      if (close <= 0n || this.qty[asset] <= 0n) return false;
       const targetVal = (equity * BigInt(decision.pct)) / 100n;
       const wantQty = (targetVal * SCALE) / close;
       const sellQty = wantQty >= this.qty[asset] ? this.qty[asset] : wantQty;
       if (sellQty > 0n) {
         this.pending.push({ action: 'sell', asset, timestamp: this.lastTimestamp, sellQty });
+        return true;
       }
+      return false;
     }
+    return false;
   }
 
   positionWeight(asset: Asset): number {
@@ -256,12 +299,20 @@ class ExactShadowLedger {
   freeBtcWeight(): number {
     const eq = Number(this.totalHoldings());
     if (eq <= 0) return 0;
-    const free = this.btc > this.reservedBtc ? this.btc - this.reservedBtc : 0n;
+    const reserved = this.reservedBuyBtc();
+    const free = this.btc > reserved ? this.btc - reserved : 0n;
     return Number(free) / eq;
   }
 
   totalRiskExposure(): number {
-    return this.positionWeight('ETH') + this.positionWeight('SOL') + this.positionWeight('RAY');
+    const eq = Number(this.totalHoldings());
+    const pendingBuyWeight = eq > 0 ? Number(this.reservedBuyBtc()) / eq : 0;
+    return (
+      this.positionWeight('ETH') +
+      this.positionWeight('SOL') +
+      this.positionWeight('RAY') +
+      pendingBuyWeight
+    );
   }
 
   elapsedSteps(timestamp: number): number {
@@ -279,8 +330,6 @@ class ExactShadowLedger {
 class BreadthAdaptiveStrategy {
   private ledger = new ExactShadowLedger();
   private closes: Record<Asset, number[]> = { ETH: [], SOL: [], RAY: [] };
-  private lastExitStep: Record<Asset, number> = { ETH: -99, SOL: -99, RAY: -99 };
-  private lastExitWasLoss: Record<Asset, boolean> = { ETH: false, SOL: false, RAY: false };
   private riskHalted = false;
 
   handleCandle(candle: CandleInput): Decision {
@@ -310,30 +359,38 @@ class BreadthAdaptiveStrategy {
     }
 
     const isHeld = this.ledger.positionWeight(sym) > 0.01;
+    const canQueueBuy =
+      !this.ledger.hasUnconfirmedPriorOrder() && !this.ledger.hasQueuedBuyThisStep();
 
-    // 1. Timestamp-anchored mandatory >= 1 filled trade safeguard on lowest-volatility pair (ETH)
+    // 1. Wide, multi-asset, gap-proof mandatory >= 1 filled trade safeguard
+    // Prefers calm ETH at elapsed 268-269; widens to any available asset (ETH/SOL/RAY)
+    // from elapsed 270-281 and automatically retries if a next-step gap cancels the order.
     if (
       !isHeld &&
+      canQueueBuy &&
       this.ledger.filledTrades === 0 &&
-      sym === 'ETH' &&
       elapsed >= PARAMS.safeguardStartElapsed &&
-      elapsed <= PARAMS.safeguardForceElapsed
+      elapsed <= PARAMS.safeguardEndElapsed
     ) {
-      const calmOrForced = closeNum >= openNum || elapsed >= PARAMS.safeguardForceElapsed;
-      if (calmOrForced && this.ledger.freeBtcWeight() >= 0.21) {
+      const preferEthWindow = elapsed < PARAMS.safeguardAnyAssetElapsed;
+      const assetEligible = preferEthWindow ? sym === 'ETH' && closeNum >= openNum : true;
+      if (assetEligible && this.ledger.freeBtcWeight() >= 0.21) {
         const decision: Decision = { action: 'buy', pct: 20 };
-        this.ledger.queueDecision(sym, decision, 'safeguard');
-        return decision;
+        if (this.ledger.queueDecision(sym, decision, 'safeguard')) {
+          return decision;
+        }
       }
     }
     if (
       isHeld &&
       this.ledger.entryTag[sym] === 'safeguard' &&
+      !this.ledger.hasPendingOrderFor(sym) &&
       step >= this.ledger.entryStep[sym] + 1
     ) {
       const decision: Decision = { action: 'sell', pct: 100 };
-      this.ledger.queueDecision(sym, decision);
-      return decision;
+      if (this.ledger.queueDecision(sym, decision)) {
+        return decision;
+      }
     }
 
     if (arr.length < PARAMS.warmupBars) {
@@ -392,16 +449,21 @@ class BreadthAdaptiveStrategy {
       const hitChandelier = heldBars >= PARAMS.minHoldBars && pnl > 0.008 && drawdownFromPeak >= trailDist;
       const trendBroken = heldBars >= PARAMS.minHoldBars && emaFast < emaSlow * 0.998 && slowSlope < -0.0002;
 
-      if (this.riskHalted || hitHardStop || hitBreakevenLock || hitChandelier || trendBroken) {
-        decision = { action: 'sell', pct: 100 };
-        this.lastExitStep[sym] = step;
-        this.lastExitWasLoss[sym] = pnl < 0.006;
+      if (
+        !this.ledger.hasPendingOrderFor(sym) &&
+        (this.riskHalted || hitHardStop || hitBreakevenLock || hitChandelier || trendBroken)
+      ) {
+        const candidate: Decision = { action: 'sell', pct: 100 };
+        if (this.ledger.queueDecision(sym, candidate)) {
+          decision = candidate;
+        }
       }
     } else if (
       !this.riskHalted &&
+      canQueueBuy &&
       elapsed <= PARAMS.lastTrendEntryStep &&
-      step - this.lastExitStep[sym] >=
-        (this.lastExitWasLoss[sym] ? PARAMS.lossCooldownBars : PARAMS.reentryCooldownBars)
+      step - this.ledger.lastExitStep[sym] >=
+        (this.ledger.lastExitWasLoss[sym] ? PARAMS.lossCooldownBars : PARAMS.reentryCooldownBars)
     ) {
       const freePct = Math.floor(this.ledger.freeBtcWeight() * 100) - 1;
       const roomPct = Math.floor((PARAMS.maxPortfolioExposure - this.ledger.totalRiskExposure()) * 100);
@@ -434,12 +496,14 @@ class BreadthAdaptiveStrategy {
         const desiredPct = Math.round(Math.min(assetCap, Math.max(20, invVolPct)) * ddScale);
         const finalPct = Math.min(maxDeployPct, desiredPct);
         if (finalPct >= 20) {
-          decision = { action: 'buy', pct: finalPct };
+          const candidate: Decision = { action: 'buy', pct: finalPct };
+          if (this.ledger.queueDecision(sym, candidate, 'trend')) {
+            decision = candidate;
+          }
         }
       }
     }
 
-    this.ledger.queueDecision(sym, decision, 'trend');
     return decision;
   }
 }
